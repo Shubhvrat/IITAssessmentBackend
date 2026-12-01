@@ -25,16 +25,8 @@ def register(request):
         return Response({"message": "Choose a valid role type"}, status=status.HTTP_400_BAD_REQUEST)
 
     role_aliases = {"technician": ("technician", "tech"), "auditor": ("auditor", "audit")}[role_type]
-    role_query = Q()
-    for alias in role_aliases:
-        role_query |= Q(role_type__iexact=alias) | Q(role_name__iexact=alias)
-    role = Roles.objects.filter(role_query).first()
-    if role is None:
-        return Response({"message": f"The {role_type} role is not configured"}, status=status.HTTP_400_BAD_REQUEST)
-
-    role_values = {(role.role_name or "").strip().lower(), (role.role_type or "").strip().lower()}
-    if role_values & {"admin", "administrator"}:
-        return Response({"message": "Admin accounts can only be created by an administrator"}, status=status.HTTP_400_BAD_REQUEST)
+    role_name = "Technician" if role_type == "technician" else "Auditor"
+    role_id_prefix = "TECH" if role_type == "technician" else "AUD"
 
     try:
         validate_password(password)
@@ -42,9 +34,32 @@ def register(request):
         return Response({"message": " ".join(error.messages)}, status=status.HTTP_400_BAD_REQUEST)
 
     with transaction.atomic():
-        # Prevent two simultaneous registrations from claiming the same name.
+        # Serialize registration so missing role rows and duplicate names are
+        # handled safely when requests arrive at the same time.
         with connection.cursor() as cursor:
             cursor.execute("SELECT pg_advisory_xact_lock(%s)", [731942003])
+
+        role_query = Q()
+        for alias in role_aliases:
+            role_query |= Q(role_type__iexact=alias) | Q(role_name__iexact=alias)
+        role = Roles.objects.filter(role_query).first()
+
+        if role is None:
+            role_id = role_id_prefix
+            suffix = 1
+            while Roles.objects.filter(roleid=role_id).exists():
+                role_id = f"{role_id_prefix}{suffix}"
+                suffix += 1
+            role = Roles.objects.create(
+                roleid=role_id,
+                role_name=role_name,
+                role_type=role_type,
+            )
+
+        role_values = {(role.role_name or "").strip().lower(), (role.role_type or "").strip().lower()}
+        if role_values & {"admin", "administrator"}:
+            return Response({"message": "Admin accounts can only be created by an administrator"}, status=status.HTTP_400_BAD_REQUEST)
+
         if Users.objects.filter(username__iexact=username).exists():
             return Response({"message": "That name is already registered"}, status=status.HTTP_409_CONFLICT)
 
