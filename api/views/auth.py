@@ -1,11 +1,68 @@
+from uuid import uuid4
+
 from django.contrib.auth.hashers import check_password, make_password
+from django.contrib.auth.password_validation import validate_password
 from django.core import signing
+from django.core.exceptions import ValidationError
+from django.db import connection, transaction
 from django.db.models import Q
 from rest_framework import status
 from rest_framework.decorators import api_view
 from rest_framework.response import Response
 
-from ..models import Users
+from ..models import Roles, Users
+
+
+@api_view(['POST'])
+def register(request):
+    username = str(request.data.get("username", "")).strip()
+    password = request.data.get("password", "")
+    role_type = str(request.data.get("role_type", "")).strip().lower()
+
+    if not username or not isinstance(password, str) or not password:
+        return Response({"message": "Name and password are required"}, status=status.HTTP_400_BAD_REQUEST)
+    if role_type not in {"technician", "auditor"}:
+        return Response({"message": "Choose a valid role type"}, status=status.HTTP_400_BAD_REQUEST)
+
+    role_aliases = {"technician": ("technician", "tech"), "auditor": ("auditor", "audit")}[role_type]
+    role_query = Q()
+    for alias in role_aliases:
+        role_query |= Q(role_type__iexact=alias) | Q(role_name__iexact=alias)
+    role = Roles.objects.filter(role_query).first()
+    if role is None:
+        return Response({"message": f"The {role_type} role is not configured"}, status=status.HTTP_400_BAD_REQUEST)
+
+    role_values = {(role.role_name or "").strip().lower(), (role.role_type or "").strip().lower()}
+    if role_values & {"admin", "administrator"}:
+        return Response({"message": "Admin accounts can only be created by an administrator"}, status=status.HTTP_400_BAD_REQUEST)
+
+    try:
+        validate_password(password)
+    except ValidationError as error:
+        return Response({"message": " ".join(error.messages)}, status=status.HTTP_400_BAD_REQUEST)
+
+    with transaction.atomic():
+        # Prevent two simultaneous registrations from claiming the same name.
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT pg_advisory_xact_lock(%s)", [731942003])
+        if Users.objects.filter(username__iexact=username).exists():
+            return Response({"message": "That name is already registered"}, status=status.HTTP_409_CONFLICT)
+
+        user = Users.objects.create(
+            userid=uuid4().hex.upper(),
+            username=username,
+            password=make_password(password),
+            roleid=role,
+            access_status=1 if role_type == "auditor" else 0,
+        )
+
+    return Response({
+        "message": "Account created. You can now sign in.",
+        "user_id": user.userid,
+        "username": user.username,
+        "role_type": role.role_type,
+        "role_name": role.role_name,
+    }, status=status.HTTP_201_CREATED)
 
 
 @api_view(['POST'])
